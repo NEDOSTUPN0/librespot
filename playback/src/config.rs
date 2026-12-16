@@ -1,7 +1,36 @@
-use std::{mem, path::PathBuf, str::FromStr, time::Duration};
+use std::{mem, path::PathBuf, str::FromStr, sync::Arc, time::Duration};
+
+use librespot_core::SpotifyUri;
 
 pub use crate::dither::{DithererBuilder, TriangularDitherer, mk_ditherer};
-use crate::{convert::i24, player::duration_to_coefficient};
+use crate::{
+    convert::i24,
+    decoder::AudioDecoder,
+    player::{NormalisationData, duration_to_coefficient},
+};
+
+/// Opens the file behind a `spotify:local:` URI for the player; see
+/// [`PlayerConfig::local_file_opener`].
+pub type LocalFileOpener = Arc<dyn Fn(&SpotifyUri) -> Option<OpenedLocalFile> + Send + Sync>;
+
+/// A local file an application opened for the player.
+pub struct OpenedLocalFile {
+    /// Must produce interleaved stereo samples at [`crate::SAMPLE_RATE`],
+    /// as the player's own decoders do; the application resamples and
+    /// remixes whatever the file holds.
+    pub decoder: Box<dyn AudioDecoder + Send>,
+    pub duration_ms: u32,
+    /// `None` plays the file at the player's default gain.
+    pub normalisation_data: Option<NormalisationData>,
+    pub path: PathBuf,
+    pub name: String,
+    pub artists: Option<String>,
+    pub album: Option<String>,
+    pub album_artists: Option<String>,
+    pub number: Option<u32>,
+    pub disc_number: Option<u32>,
+    pub language: Option<String>,
+}
 
 #[derive(Clone, Copy, Debug, Hash, PartialOrd, Ord, PartialEq, Eq, Default)]
 pub enum Bitrate {
@@ -147,6 +176,14 @@ pub struct PlayerConfig {
     pub normalisation_knee_db: f64,
 
     pub local_file_directories: Vec<PathBuf>,
+    /// Opens local files instead of the lookup built from
+    /// `local_file_directories`, for an application that keeps its own
+    /// library: it can match URIs to files its own way, see files added
+    /// after the player started, and decode formats and sample rates the
+    /// built-in decoder refuses. Called on the track loader, which the
+    /// built-in lookup also blocks on file I/O; `None` makes the track
+    /// unavailable.
+    pub local_file_opener: Option<LocalFileOpener>,
 
     // pass function pointers so they can be lazily instantiated *after* spawning a thread
     // (thereby circumventing Send bounds that they might not satisfy)
@@ -176,6 +213,7 @@ impl Default for PlayerConfig {
             ditherer: Some(mk_ditherer::<TriangularDitherer>),
             position_update_interval: None,
             local_file_directories: Vec::new(),
+            local_file_opener: None,
         }
     }
 }

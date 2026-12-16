@@ -22,7 +22,7 @@ use crate::decoder::PassthroughDecoder;
 use crate::{
     audio::{AudioDecrypt, AudioFetchParams, AudioFile, StreamLoaderController},
     audio_backend::Sink,
-    config::{Bitrate, NormalisationMethod, NormalisationType, PlayerConfig},
+    config::{Bitrate, NormalisationMethod, NormalisationType, OpenedLocalFile, PlayerConfig},
     convert::Converter,
     core::{Error, Session, SpotifyId, SpotifyUri, audio_key::AudioKeyError, util::SeqGenerator},
     decoder::{AudioDecoder, AudioPacket, AudioPacketPosition, SymphoniaDecoder},
@@ -1360,6 +1360,10 @@ impl PlayerTrackLoader {
     ) -> Option<PlayerLoadedTrackData> {
         info!("Loading local file with Spotify URI <{}>", track_uri);
 
+        if let Some(opener) = &self.config.local_file_opener {
+            return Self::load_opened_local_track(opener(&track_uri), track_uri, position_ms);
+        }
+
         let SpotifyUri::Local { duration, .. } = track_uri else {
             error!("Unable to determine track duration for local file: not a local file URI");
             return None;
@@ -1450,6 +1454,74 @@ impl PlayerTrackLoader {
                     number: local_file_metadata.number,
                     disc_number: local_file_metadata.disc_number,
                     path: path.to_path_buf(),
+                },
+            },
+        })
+    }
+}
+
+impl PlayerTrackLoader {
+    /// A local file the application opened through `local_file_opener`.
+    fn load_opened_local_track(
+        opened: Option<OpenedLocalFile>,
+        track_uri: SpotifyUri,
+        position_ms: u32,
+    ) -> Option<PlayerLoadedTrackData> {
+        let Some(mut opened) = opened else {
+            error!("Unable to open local file <{track_uri}>");
+            return None;
+        };
+
+        let stream_position_ms = match opened.decoder.seek(position_ms) {
+            Ok(new_position_ms) => new_position_ms,
+            Err(e) => {
+                error!(
+                    "PlayerTrackLoader::load_opened_local_track error seeking to starting position {position_ms}: {e}"
+                );
+                return None;
+            }
+        };
+
+        let normalisation_data = opened.normalisation_data.unwrap_or_default();
+        let file_size = fs::metadata(&opened.path).map_or(0, |meta| meta.len());
+        let duration_secs = u64::from(opened.duration_ms / 1000).max(1);
+        let bytes_per_second = (file_size / duration_secs) as usize;
+
+        info!(
+            "Loaded <{}> from path <{}>",
+            opened.name,
+            opened.path.display()
+        );
+
+        Some(PlayerLoadedTrackData {
+            decoder: opened.decoder,
+            normalisation_data,
+            stream_loader_controller: StreamLoaderController::from_local_file(file_size),
+            bytes_per_second,
+            duration_ms: opened.duration_ms,
+            stream_position_ms,
+            is_explicit: false,
+            audio_item: AudioItem {
+                duration_ms: opened.duration_ms,
+                uri: track_uri.to_uri(),
+                track_id: track_uri,
+                files: Default::default(),
+                name: opened.name,
+                covers: vec![],
+                language: opened
+                    .language
+                    .map(|language| vec![language])
+                    .unwrap_or_default(),
+                is_explicit: false,
+                availability: Ok(()),
+                alternatives: None,
+                unique_fields: UniqueFields::Local {
+                    artists: opened.artists,
+                    album: opened.album,
+                    album_artists: opened.album_artists,
+                    number: opened.number,
+                    disc_number: opened.disc_number,
+                    path: opened.path,
                 },
             },
         })
